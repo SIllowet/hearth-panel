@@ -11,3 +11,6 @@ sys.path.insert(0, BASE)
 os.environ.setdefault('HEARTH_CONFIG',
                       os.path.join(tempfile.mkdtemp(prefix='hearth-test-'), 'config.json'))
 os.environ.setdefault('HEARTH_NO_OPEN', '1')
+# Tests must never download Java or pip-install anything. The auto-setup tests
+# turn it back on for themselves, with the downloads faked.
+os.environ.setdefault('HEARTH_NO_AUTOSETUP', '1')
