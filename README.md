@@ -36,7 +36,7 @@ taskbar, so it minimises and closes like any other program.
 - **An AI that lives in your server** — optional. You name it, you pick its brain (a free local model or any paid API), and it talks to players in chat and runs commands for people you trust. [Details below.](#the-ai)
 - **Public address via playit.gg** — optional, and one button: Hearth downloads the agent, checks it is really playit's, links it to your account when you approve it in the browser, finds each world's address by itself, and opens the tunnel whenever a world starts.
 - **Shows every way in** — Home lists the address for friends anywhere, on your Tailscale network, and on your wifi, each one tap to copy.
-- **Tells you what is missing** — Hearth checks what it needs when it starts and explains anything absent in plain words, with a link that fixes it. It never installs anything on your behalf.
+- **Sets itself up** — the first time it opens, Hearth fetches whatever it is missing by itself: Python (if the launcher can't find one), the right Java for your worlds, Pillow for world icons, and a desktop shortcut. All per-user, no admin prompt, and Java goes into Hearth's own folder. [Details below.](#automatic-setup)
 - **Helps you pick how people join** — say who is coming, and Hearth looks at your connection and recommends playit, Tailscale or forwarding a port, with a reason. Some connections cannot forward a port at all, and it will tell you so.
 - **Its own window** — not a browser tab. Own taskbar button, and it can put a shortcut on your desktop.
 - **Updates itself** — when you ask it to. Your worlds, backups and settings are never touched. [Details below.](#keeping-it-up-to-date)
@@ -52,18 +52,36 @@ You need:
 | | |
 |---|---|
 | **Windows 10 / 11** | The panel shells out to `netstat`, `tasklist` and `taskkill`, so it is Windows-only as written. |
-| **Python 3.10 or newer** | [python.org/downloads](https://github.com/SIllowet/hearth-panel/releases) — tick **"Add Python to PATH"** during setup. |
-| **Java** | Minecraft servers are Java programs. Match the version to your Minecraft version — modern versions need Java 21+, older ones need Java 17. [Microsoft OpenJDK](https://github.com/SIllowet/hearth-panel/releases) works well. |
-| **Pillow** *(optional)* | Only needed for the world-icon feature: `pip install Pillow` |
+| **Python 3.10 or newer** | Installed for you by `start-panel.bat` if it is missing. |
+| **Java** | Downloaded for you — Hearth fetches the exact version each world needs (8, 17 or 21) from Adoptium into its own `runtime/` folder. A Java you already have is used if it fits. |
+| **Pillow** *(optional)* | Only for world icons. Installed for you on first run (`pip install --user Pillow`). |
 | **A playit.gg account** *(optional)* | Only if you want friends outside your home network to join. Free — and Hearth downloads the program for you. |
 | **An AI provider** *(optional)* | Only for the AI companion. [Ollama](https://github.com/SIllowet/hearth-panel/releases) runs free on your own PC; any paid API works too. No Python packages needed either way. |
 
 The panel itself needs no other Python packages — everything else is the standard library.
 
-**You do not have to check any of this yourself.** Hearth looks when it starts,
-and if something is missing it opens on **Setup** and tells you what and why, in
-plain words, with a link that fixes it. It never installs anything behind your
-back.
+**You do not have to install any of this yourself.** Double-click
+`start-panel.bat` and Hearth sets everything up — see
+[Automatic setup](#automatic-setup) for exactly what it does and how to turn it
+off.
+
+### Automatic setup
+
+| What | When | How | Where it goes |
+|---|---|---|---|
+| **Python** | `start-panel.bat` can't find one anywhere | `winget install Python.Python.3.12 --scope user`, or the official python.org installer run silently if winget is missing | Your Windows user only — no admin prompt |
+| **Java** | On start, and before a world starts, if no Java on the PC is new enough for it | The Temurin build from Adoptium's API, checked against Adoptium's published SHA-256 — anything that doesn't match is thrown away | `runtime/java-<version>/` inside the Hearth folder. Nothing is installed into Windows; delete the folder to undo it |
+| **Pillow** | On start, if it isn't importable | `pip install --user Pillow` | Your user's Python packages |
+| **Desktop shortcut** | First start only | Same as *Setup → Add it to my desktop* | Your desktop. Delete it and it stays deleted |
+
+The window opens straight away while this happens in the background. **Setup**
+shows what it is doing, and anything that fails gets a *Try again* button.
+Starting a world that needs a Java you don't have yet downloads it first and
+then starts the world by itself.
+
+Don't want any of it? Put `"autoSetup": false` in `config.json` (or set
+`HEARTH_NO_AUTOSETUP=1`) and Hearth goes back to only telling you what is
+missing.
 
 ---
 
@@ -81,8 +99,8 @@ back.
 
    It finds Python wherever it lives — you do not need to have ticked "Add Python
    to PATH", which is what usually causes *"Python was not found"* on a PC that
-   has it installed. If Python genuinely is not there, it says so and takes you
-   to the download page.
+   has it installed. If Python genuinely is not there, it installs it for you
+   (per-user, no admin prompt) and carries on.
 
    `python app.py` works too if you prefer a terminal.
 
@@ -655,7 +673,7 @@ line of a world's console says which Java it was started with.
 Chrome's app mode for that, so if neither is installed it falls back to your
 normal browser. Everything still works; it is just a tab.
 
-**Icons don't work** — install Pillow: `pip install Pillow`.
+**Icons don't work** — Hearth installs Pillow on start; if that failed, Setup has a *Try again* button, or run `pip install Pillow` yourself.
 
 **The panel shows a world as running with an empty console** — that world was started by
 a previous run of the panel, so this one has no pipe to its output. Commands you type

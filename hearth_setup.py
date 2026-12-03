@@ -2,11 +2,15 @@
 """
 Hearth - first-run checks and updates.
 
-Two jobs, both deliberately boring:
+Three jobs, all deliberately boring:
 
   doctor()  - works out what's missing and says so in words a friend would
-              understand. It never installs anything. Every problem comes with
-              a link and a one-line explanation of why Hearth wants it.
+              understand. Every problem comes with a one-line explanation of
+              why Hearth wants it.
+
+  auto_setup() - fetches what is missing (Java, Pillow, a desktop shortcut)
+              by itself on start, into Hearth's own folder. Nothing goes into
+              Windows and nothing needs an administrator.
 
   updates   - checks a VERSION file on GitHub, stages a new copy, and applies
               it on the next start. It only ever replaces Hearth's own files;
@@ -15,13 +19,13 @@ Two jobs, both deliberately boring:
 Standard library only, like the rest of the panel. No pip install.
 """
 
-import hashlib, json, os, re, shutil, socket, subprocess, sys, time, glob
+import hashlib, json, os, re, shutil, socket, subprocess, sys, threading, time, glob
 import urllib.request, urllib.error, zipfile, io
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 
-APP_VERSION = "1.7.0"      # only a fallback; the VERSION file is the truth
+APP_VERSION = "1.8.0"      # only a fallback; the VERSION file is the truth
 
 REPO = "SIllowet/hearth-panel"
 BRANCH = "main"
@@ -35,6 +39,9 @@ SUMS_URL = "https://raw.githubusercontent.com/%s/%s/SHA256SUMS" % (REPO, BRANCH)
 RELEASES_PAGE = "https://github.com/%s" % REPO
 
 STAGE_DIR = os.path.join(BASE, '.update')
+# Java that Hearth downloaded for itself lives here, one folder per version.
+# Nothing goes into Windows - deleting this folder undoes it completely.
+RUNTIME_DIR = os.path.join(BASE, 'runtime')
 STAGE_PAYLOAD = os.path.join(STAGE_DIR, 'payload')
 STAGE_MARK = os.path.join(STAGE_DIR, 'ready.json')
 
@@ -51,7 +58,8 @@ APP_DIRS = ['ui']
 # Never touched, whatever else happens. Mirrors .gitignore.
 PROTECTED = {
     'config.json', 'ai_config.json', 'ai_memory.json', 'panel.log',
-    'servers', 'backups', 'worlds', '.playit-secret',
+    'servers', 'backups', 'worlds', '.playit-secret', 'runtime',
+    '.hearth-setup.json',
 }
 
 
@@ -180,6 +188,9 @@ def java_candidates():
     for pat in JAVA_GLOBS + LAUNCHER_JAVA_GLOBS:
         for d in glob.glob(pat):
             add(os.path.join(d, 'bin', exe_name))
+    # The Javas Hearth fetched for itself (see fetch_java below).
+    for d in sorted(glob.glob(os.path.join(RUNTIME_DIR, 'java-*'))):
+        add(_java_in(d))
     add(shutil.which('java'))
     return out
 
@@ -221,9 +232,11 @@ def _check_java():
             "detail": "Java %s found - too old" % ver,
             "why": "Minecraft 1.20 and newer need Java 17 or later. Yours is "
                    "older, so the server would refuse to start.",
-            "fix": {"kind": "link", "label": "Get Java 21",
+            "fix": {"kind": "action", "label": "Set it up for me",
+                    "action": "/api/setup/run",
                     "url": "https://adoptium.net/temurin/releases/?version=21",
-                    "note": "Pick the .msi installer for Windows x64."},
+                    "note": "Hearth downloads Java 21 into its own folder. "
+                            "Nothing is installed into Windows."},
         }
     return {
         "id": "java", "label": "Java", "ok": ok,
@@ -231,9 +244,11 @@ def _check_java():
         "why": "Minecraft servers run on Java. Without it the server cannot "
                "start, though the panel itself will still open.",
         "fix": None if ok else {
-            "kind": "link", "label": "Get Java 21",
+            "kind": "action", "label": "Set it up for me",
+            "action": "/api/setup/run",
             "url": "https://adoptium.net/temurin/releases/?version=21",
-            "note": "Pick the .msi installer for Windows x64, then reopen Hearth."},
+            "note": "Hearth downloads Java 21 into its own folder - about a "
+                    "minute. Nothing is installed into Windows."},
     }
 
 
@@ -313,6 +328,7 @@ def doctor():
         "ready": not blocking,
         "blocking": len(blocking),
         "suggestions": len(optional),
+        "autosetup": setup_status(),
     }
 
 
@@ -896,3 +912,292 @@ def _signature_of(path):
     if not txt:
         return None
     return txt
+
+
+# ------------------------------------------------------------ auto setup
+# Someone who just downloaded Hearth should not have to go hunting for the
+# right Java, a picture library and a desktop shortcut. On start Hearth fetches
+# whatever is missing by itself, the same way it already fetches server jars:
+# from the vendor's own published release, checked against the vendor's own
+# checksum, into this folder. Nothing is installed into Windows, nothing needs
+# an administrator, and deleting `runtime/` undoes it.
+#
+# Turn it off with "autoSetup": false in config.json, or HEARTH_NO_AUTOSETUP=1.
+ADOPTIUM_API = ("https://api.adoptium.net/v3/assets/latest/%d/hotspot"
+                "?architecture=%s&image_type=%s&os=%s&vendor=eclipse")
+JAVA_DEFAULT = 21
+SETUP_MARK = os.path.join(BASE, '.hearth-setup.json')
+
+_setup_lock = threading.Lock()
+_java_locks = {}
+SETUP = {"running": False, "step": "", "done": [], "failed": [], "at": 0}
+
+
+def _java_in(folder):
+    """The java program inside an unpacked Java folder, wherever the archive
+    put it (Temurin nests everything one folder down), or None."""
+    exe_name = 'java.exe' if os.name == 'nt' else 'java'
+    for cand in (os.path.join(folder, 'bin', exe_name),) + tuple(
+            glob.glob(os.path.join(folder, '*', 'bin', exe_name))) + tuple(
+            glob.glob(os.path.join(folder, '*', 'Contents', 'Home', 'bin', exe_name))):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def java_to_fetch(need):
+    """Which Java to download for a world that asks for `need`.
+    Adoptium only keeps the long-term versions around, and every one of them
+    runs what came before it up to the next - Java 17 runs 1.17 fine, which
+    nominally wanted 16."""
+    if not need or need <= 8:
+        return 8 if need else JAVA_DEFAULT
+    for lts in (11, 17, 21, 25):
+        if need <= lts:
+            return lts
+    return need
+
+
+def _platform():
+    """Adoptium's names for this OS, CPU and the archive type it ships."""
+    import platform
+    if os.name == 'nt':
+        osn, ext = 'windows', 'zip'
+    elif sys.platform == 'darwin':
+        osn, ext = 'mac', 'tar.gz'
+    else:
+        osn, ext = 'linux', 'tar.gz'
+    m = (platform.machine() or '').lower()
+    arch = 'aarch64' if m in ('arm64', 'aarch64') else 'x64'
+    return osn, arch, ext
+
+
+def _adoptium_package(major, timeout=15):
+    """{"name", "link", "checksum", "size"} for the newest Temurin build of
+    `major` for this PC. A JRE if there is one (smaller), else the full JDK."""
+    osn, arch, _ext = _platform()
+    for image in ('jre', 'jdk'):
+        try:
+            data = json.loads(_get(ADOPTIUM_API % (major, arch, image, osn),
+                                   timeout).decode('utf-8'))
+        except Exception:
+            continue
+        for item in data or []:
+            pkg = ((item or {}).get('binary') or {}).get('package') or {}
+            name = pkg.get('name') or ''
+            if pkg.get('link') and re.match(r'^[0-9a-f]{64}$', (pkg.get('checksum') or '').lower()) \
+                    and (name.endswith('.zip') or name.endswith('.tar.gz')):
+                return pkg
+    return None
+
+
+def _safe_extract(blob, name, dest):
+    """Unpack a zip or tar.gz into dest, refusing any entry that would land
+    outside it."""
+    root = os.path.realpath(dest)
+
+    def inside(rel):
+        p = os.path.realpath(os.path.join(dest, rel))
+        return p == root or p.startswith(root + os.sep)
+
+    if name.endswith('.zip'):
+        with zipfile.ZipFile(io.BytesIO(blob)) as z:
+            for n in z.namelist():
+                if not inside(n):
+                    raise ValueError("unsafe path in archive: %s" % n)
+            z.extractall(dest)
+    else:
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(blob), mode='r:gz') as t:
+            members = []
+            for m in t.getmembers():
+                if not inside(m.name) or m.islnk() or (m.issym() and not inside(
+                        os.path.join(os.path.dirname(m.name), m.linkname))):
+                    raise ValueError("unsafe path in archive: %s" % m.name)
+                members.append(m)
+            t.extractall(dest, members=members)
+    # zip drops the "can run" bit on Linux and macOS
+    if os.name != 'nt':
+        for r, _d, files in os.walk(dest):
+            if os.path.basename(r) == 'bin':
+                for fn in files:
+                    try:
+                        os.chmod(os.path.join(r, fn), 0o755)
+                    except Exception:
+                        pass
+
+
+def have_java(need):
+    """True if some Java on this PC is new enough for `need`."""
+    for exe in java_candidates():
+        v = java_version(exe)
+        if v and v >= (need or 1):
+            return True
+    return False
+
+
+def fetch_java(major, timeout=300):
+    """Download Temurin Java `major` into runtime/java-<major>. Checked against
+    the SHA-256 Adoptium publishes for it; anything that does not match is
+    thrown away. Returns {"ok", "msg", "path"}."""
+    major = int(major)
+    lock = _java_locks.setdefault(major, threading.Lock())
+    with lock:
+        dest = os.path.join(RUNTIME_DIR, 'java-%d' % major)
+        exe = _java_in(dest) if os.path.isdir(dest) else None
+        if exe:
+            return {"ok": True, "path": exe, "msg": "Java %d is already here." % major}
+        pkg = _adoptium_package(major)
+        if not pkg:
+            return {"ok": False, "msg": "Could not reach Adoptium to fetch Java %d. "
+                                        "Check your connection, or get it from "
+                                        "adoptium.net yourself." % major}
+        try:
+            blob = _get(pkg['link'], timeout)
+        except Exception:
+            return {"ok": False, "msg": "The Java %d download did not finish. "
+                                        "Try again." % major}
+        if hashlib.sha256(blob).hexdigest() != pkg['checksum'].lower():
+            return {"ok": False, "msg": "The Java %d download did not match what "
+                                        "Adoptium published, so Hearth threw it "
+                                        "away." % major}
+        part = dest + '.part'
+        shutil.rmtree(part, ignore_errors=True)
+        try:
+            os.makedirs(part, exist_ok=True)
+            _safe_extract(blob, pkg['name'], part)
+            if not _java_in(part):
+                raise ValueError("no java program inside")
+            shutil.rmtree(dest, ignore_errors=True)
+            os.replace(part, dest)
+        except Exception as e:
+            shutil.rmtree(part, ignore_errors=True)
+            return {"ok": False, "msg": "Could not unpack Java %d (%s)." % (major, str(e)[:80])}
+        exe = _java_in(dest)
+        return {"ok": True, "path": exe, "msg": "Java %d is ready." % major}
+
+
+def ensure_java(need):
+    """Make sure a Java good enough for `need` is here, fetching one if not."""
+    if need and have_java(need):
+        return {"ok": True, "msg": "A good enough Java is already here."}
+    if not need and java_candidates():
+        return {"ok": True, "msg": "Java is already here."}
+    return fetch_java(java_to_fetch(need))
+
+
+def have_pillow():
+    try:
+        import importlib.util
+        return importlib.util.find_spec('PIL') is not None
+    except Exception:
+        return False
+
+
+def fetch_pillow(timeout=240):
+    """pip install --user Pillow, for world icons. Optional - a failure here
+    only means icons cannot be resized."""
+    if have_pillow():
+        return {"ok": True, "msg": "Pillow is already here."}
+    exe = sys.executable or ''
+    # pythonw has no console, which pip is fine with - but python.exe beside
+    # it reports errors better if it is there.
+    if exe.lower().endswith('pythonw.exe'):
+        alt = exe[:-len('pythonw.exe')] + 'python.exe'
+        if os.path.exists(alt):
+            exe = alt
+    if not exe:
+        return {"ok": False, "msg": "Could not work out which Python to use."}
+    try:
+        p = subprocess.run([exe, '-m', 'pip', 'install', '--user', '--quiet',
+                            '--disable-pip-version-check', 'Pillow'],
+                           capture_output=True, text=True, timeout=timeout,
+                           creationflags=NO_WINDOW)
+    except Exception as e:
+        return {"ok": False, "msg": "pip did not run (%s)." % str(e)[:70]}
+    if p.returncode != 0:
+        err = ((p.stderr or '') + (p.stdout or '')).strip().splitlines()
+        return {"ok": False, "msg": "pip could not install Pillow. %s"
+                                    % (err[-1][:110] if err else '')}
+    try:
+        import site, importlib
+        importlib.invalidate_caches()
+        us = site.getusersitepackages()
+        if us and us not in sys.path:
+            sys.path.append(us)
+    except Exception:
+        pass
+    return {"ok": True, "msg": "Pillow is ready - world icons work now."}
+
+
+def _setup_mark():
+    try:
+        return json.load(open(SETUP_MARK, encoding='utf-8')) or {}
+    except Exception:
+        return {}
+
+
+def _save_setup_mark(m):
+    try:
+        with open(SETUP_MARK, 'w', encoding='utf-8') as f:
+            json.dump(m, f)
+    except Exception:
+        pass
+
+
+def setup_status():
+    return {"running": SETUP["running"], "step": SETUP["step"],
+            "done": list(SETUP["done"]), "failed": list(SETUP["failed"]),
+            "at": SETUP["at"]}
+
+
+def auto_setup(java_needs=(), shortcut=True, pillow=True):
+    """Fetch everything Hearth uses that is not here yet. Safe to call again
+    and again: anything already present is skipped in well under a second.
+
+    java_needs - the Java versions the configured worlds ask for. With none,
+                 Java 21 is fetched if there is no Java at all.
+    shortcut   - put Hearth on the desktop, once. If it is deleted afterwards
+                 it stays deleted; the mark file remembers.
+    """
+    if not _setup_lock.acquire(blocking=False):
+        return setup_status()          # already running in another thread
+    try:
+        SETUP.update(running=True, step="", done=[], failed=[], at=int(time.time()))
+
+        def step(label, fn):
+            SETUP["step"] = label
+            try:
+                r = fn()
+            except Exception as e:
+                r = {"ok": False, "msg": "%s (%s)" % (label, str(e)[:80])}
+            (SETUP["done"] if r.get("ok") else SETUP["failed"]).append(r.get("msg", label))
+            return r
+
+        wanted = sorted({java_to_fetch(n) for n in java_needs if n}) or [0]
+        for need in wanted:
+            if need and have_java(need):
+                continue
+            if not need and java_candidates():
+                continue
+            major = need or JAVA_DEFAULT
+            step("Downloading Java %d" % major, lambda m=major: ensure_java(m))
+
+        if pillow and not have_pillow():
+            step("Installing Pillow for world icons", fetch_pillow)
+
+        mark = _setup_mark()
+        if shortcut and os.name == 'nt' and not mark.get('shortcut'):
+            if not os.path.exists(shortcut_path()):
+                r = step("Adding Hearth to the desktop", make_shortcut)
+                if r.get('ok'):
+                    mark['shortcut'] = True
+            else:
+                mark['shortcut'] = True
+        mark['last'] = int(time.time())
+        _save_setup_mark(mark)
+    finally:
+        SETUP["running"] = False
+        SETUP["step"] = ""
+        _setup_lock.release()
+    return setup_status()

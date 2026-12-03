@@ -531,7 +531,9 @@ function checkRow(c){
       ? `<a class="btn sm" href="${safeUrl(f.url)}" target="_blank" rel="noopener">${esc(f.label)}</a>`
       : (f.kind==='route'
           ? `<button class="btn sm" onclick="go('worlds')">${esc(f.label)}</button>`
-          : '');
+          : (f.kind==='action'
+              ? `<button class="btn sm" onclick="runAutoSetup(this)">${esc(f.label)}</button>`
+              : ''));
     fix=`<div class="fixrow">${btn}<span class="fixnote">${esc(f.note||'')}</span></div>`;
   }
   return `<div class="checkrow${good?' is-ok':''}">
@@ -831,6 +833,39 @@ async function addShortcut(){
   renderSetup();
 }
 
+/* Auto setup: Hearth fetches Java, Pillow and a desktop shortcut by itself
+   on start. While that runs, Setup shows what it is doing and checks again
+   when it finishes. */
+let SETUP_POLL=null;
+function autoSetupCard(){
+  const a=(DOC&&DOC.autosetup)||{};
+  if(a.running) return `<div class="okbanner">Setting things up for you&hellip;
+    ${esc(a.step||'')}. You can keep using Hearth meanwhile.</div>`;
+  const failed=(a.failed||[]);
+  if(failed.length) return `<div class="badbanner">Some of the automatic setup did not work:
+    ${failed.map(esc).join(' ')} <button class="btn sm" onclick="runAutoSetup(this)">Try again</button></div>`;
+  return '';
+}
+async function runAutoSetup(b){
+  if(b){b.disabled=true;b.textContent='Working…';}
+  let r; try{ r=await api('/api/setup/run','POST',{}); }catch(e){ r={ok:false,msg:'Could not start the setup.'}; }
+  toast(r.msg||'');
+  watchAutoSetup();
+}
+function watchAutoSetup(){
+  if(SETUP_POLL) return;
+  SETUP_POLL=setInterval(async()=>{
+    let a; try{ a=await api('/api/setup'); }catch(e){ return; }
+    if(DOC) DOC.autosetup=a;
+    if(!a.running){
+      clearInterval(SETUP_POLL); SETUP_POLL=null;
+      try{ DOC=await api('/api/doctor'); }catch(e){}
+      if(a.done&&a.done.length) toast(a.done[a.done.length-1]);
+    }
+    if(CUR==='setup') renderSetup();
+  },2000);
+}
+
 function renderSetup(){
   const body=el('setupBody'); if(!body) return;
   if(!DOC){ body.innerHTML=`<div class="card"><p class="muted">Could not run the
@@ -840,7 +875,8 @@ function renderSetup(){
         ` There ${DOC.suggestions===1?'is':'are'} ${DOC.suggestions} optional thing${DOC.suggestions===1?'':'s'} below.`:''}</div>`
     : `<div class="badbanner">${DOC.blocking} thing${DOC.blocking===1?'':'s'} need${DOC.blocking===1?'s':''}
         sorting before Hearth can run a world. Each one below says what to do.</div>`;
-  body.innerHTML = head
+  if(DOC.autosetup&&DOC.autosetup.running) watchAutoSetup();
+  body.innerHTML = autoSetupCard() + head
     + `<div class="card"><h3>What Hearth needs</h3>${DOC.checks.map(checkRow).join('')}</div>`
     + shareCard() + shortcutCard() + updateCard();
   jumpToShare();

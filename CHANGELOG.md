@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.8.0
+
+Hearth now sets itself up. Double-click `start-panel.bat` on a bare PC and you
+end up with a running panel and a world that starts, without visiting a single
+download page.
+
+- **Python is installed for you** if the launcher cannot find one anywhere:
+  winget first, the official python.org installer otherwise. Per-user, so no
+  admin prompt, with "Add to PATH" ticked. The Microsoft Store's fake `python`
+  is no longer mistaken for the real thing.
+- **Java is fetched for you.** On start Hearth downloads the Java your worlds
+  need (Temurin, from Adoptium) into its own `runtime/` folder, checked against
+  the checksum Adoptium publishes. Starting a world whose Java is missing
+  downloads it first and then starts the world by itself; making a new world
+  gets its Java ready in the background.
+- **Pillow** (for world icons) is pip-installed for your user on start.
+- **A desktop shortcut** is added on the first start - once. Delete it and it
+  stays deleted.
+- **Setup shows the progress**, and the Java problem now has a *Set it up for
+  me* button instead of a link.
+- **Off switch:** `"autoSetup": false` in `config.json`, or
+  `HEARTH_NO_AUTOSETUP=1`. Updates never touch `runtime/`.
+
 ## 1.7.0
 
 The AI got more to work with, and gets answers right more often. None of it

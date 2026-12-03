@@ -237,7 +237,62 @@ def _reader(mp, stream, watcher=None):
     except Exception:
         pass
 
-def start_server(name, auto=False):
+# ------------------------------------------------------------ auto setup
+def autosetup_on():
+    """Fetch missing things by ourselves? On unless turned off in config.json
+    ("autoSetup": false) or with HEARTH_NO_AUTOSETUP=1."""
+    return bool(hearth_setup) and CONFIG.get('autoSetup', True) is not False \
+        and not os.environ.get('HEARTH_NO_AUTOSETUP')
+
+_java_fetching = set()
+_java_fetching_lock = threading.Lock()
+
+def fetch_java_then(name, need, then):
+    """Download a Java good enough for `need` in the background, then call
+    `then` (or nothing). A second ask for the same world while one is on its
+    way is told to wait rather than starting a second download."""
+    major = hearth_setup.java_to_fetch(need)
+    mp = proc_for(name)
+    with _java_fetching_lock:
+        if name in _java_fetching:
+            return True, "Still downloading Java %d for %s - it will start by itself." % (major, name)
+        _java_fetching.add(name)
+    mp.log.append("[Hearth] %s needs Java %d, which is not on this PC. Downloading it "
+                  "now - about a minute, once." % (name, major)); mp.seq += 1
+
+    def run():
+        try:
+            r = hearth_setup.fetch_java(major)
+            mp.log.append("[Hearth] " + r.get('msg', '')); mp.seq += 1
+        finally:
+            with _java_fetching_lock:
+                _java_fetching.discard(name)
+        if r.get('ok') and then:
+            then()
+    threading.Thread(target=run, daemon=True).start()
+    return True, ("Downloading Java %d for %s first (about a minute, only this once). "
+                  "It will start by itself." % (major, name))
+
+def world_java_needs():
+    out = []
+    for s in CONFIG.get('servers') or []:
+        try:
+            out.append(java_need(server_version(s)))
+        except Exception:
+            pass
+    return out
+
+def run_auto_setup():
+    """Fetch whatever is missing, in the background. Returns straight away."""
+    if not autosetup_on():
+        return False, "Automatic setup is turned off in config.json."
+    if hearth_setup.SETUP.get('running'):
+        return True, "Already setting things up."
+    threading.Thread(target=lambda: hearth_setup.auto_setup(world_java_needs()),
+                     daemon=True).start()
+    return True, "Setting up everything Hearth needs - this can take a minute."
+
+def start_server(name, auto=False, fetched=False):
     """Launch a world. `auto` is a restart after a crash - it keeps the crash
     on show and counts towards the limit; a start from the panel clears both."""
     s = get_server(name)
@@ -250,6 +305,11 @@ def start_server(name, auto=False):
     need = java_need(version)
     java = find_java(need)
     have = java_major(java)
+    if need and have < need and autosetup_on() and not fetched:
+        # No Java good enough for this world - fetch one, then start it. Only
+        # once: if what came down still is not enough, say so below instead
+        # of going round again.
+        return fetch_java_then(name, need, lambda: start_server(name, auto, fetched=True))
     if need and have and have < need:
         return False, ("Minecraft %s needs Java %d, but the newest Java on this PC is %d. "
                        "Get Java %d from adoptium.net (the .msi for Windows x64), then start "
@@ -1338,6 +1398,11 @@ def create_server(name, version, stype, seed=''):
         entry["tunnel"]["address"] = slot_address
     CONFIG['servers'].append(entry)
     save_config(CONFIG)
+    if autosetup_on():
+        # Get the right Java ready while they look around, so the first
+        # Light the hearth does not have to wait for it.
+        threading.Thread(target=lambda: hearth_setup.ensure_java(java_need(version)),
+                         daemon=True).start()
     msg = "Created '%s' on port %d." % (name, port)
     if slot_address:
         msg = "Created '%s' — auto-assigned tunnel %s (port %d)." % (name, slot_address, port)
@@ -1704,6 +1769,12 @@ def update_server(name, version):
     if version == cur:
         return False, "This world is already on " + version + "."
     need, have = required_java(version), java_major()
+    if need and have < need and autosetup_on():
+        # Fetched in the background; the world itself is not touched until
+        # the person asks again with a Java that can run it.
+        fetch_java_then(name, need, None)
+        return False, ("Minecraft %s needs Java %d, which is not on this PC yet. Hearth is "
+                       "downloading it now - try the update again in a minute." % (version, need))
     if need and have and have < need:
         return False, ("Minecraft %s needs Java %d, but this PC's newest Java is %d. Install Microsoft "
                        "OpenJDK %d first, then update - otherwise the server won't boot." % (version, need, have, need))
@@ -2303,6 +2374,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ready": True, "checks": [],
                                  "msg": "setup checks unavailable"}); return
             self._send(200, hearth_setup.doctor()); return
+        if path == '/api/setup':
+            self._send(200, hearth_setup.setup_status() if hearth_setup else {"running": False}); return
         if path == '/api/update/check':
             if not hearth_setup:
                 self._send(200, {"ok": False, "msg": "updates unavailable"}); return
@@ -2376,6 +2449,7 @@ class Handler(BaseHTTPRequestHandler):
             '/api/server/loader':  lambda: switch_loader(name, b.get('target', '')),
             '/api/server/autorestart': lambda: set_auto_restart(name, b.get('on', True)),
             '/api/server/crash/clear': lambda: clear_crash(name),
+            '/api/setup/run':      lambda: run_auto_setup(),
         }
         if path.startswith('/api/ai/'):
             if not AI:
@@ -2458,6 +2532,10 @@ def main():
         return
     print("Hearth Control Panel running at " + url)
     threading.Thread(target=periodic_backups, daemon=True).start()
+    # First run (and every run after, cheaply): fetch Java, Pillow and the
+    # desktop shortcut if they are not here yet. The window opens straight
+    # away; Setup shows the progress.
+    run_auto_setup()
     if not os.environ.get('HEARTH_NO_OPEN'):
         try:
             if hearth_setup:

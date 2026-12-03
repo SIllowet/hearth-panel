@@ -31,3 +31,7 @@ playit.exe
 
 # The playit secret, handed to the agent through a file instead of the command line
 .playit-secret
+
+# Java that Hearth downloaded for itself, and what auto setup has done
+runtime/
+.hearth-setup.json
